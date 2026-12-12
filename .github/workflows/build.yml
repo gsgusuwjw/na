@@ -70,8 +70,8 @@ jobs:
                   applicationId = "com.example.bassapp"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 10
-                  versionName = "10.0"
+                  versionCode = 11
+                  versionName = "11.0"
               }
 
               buildTypes {
@@ -105,17 +105,10 @@ jobs:
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("androidx.activity:activity-ktx:1.9.1")
-
-              // Shizuku: runs the one-time privileged setup as the shell user so the app
-              // can read the output mix without ever showing the screen-capture prompt.
-              implementation("dev.rikka.shizuku:api:13.1.5")
-              implementation("dev.rikka.shizuku:provider:13.1.5")
           }
           EOF
 
           cat << 'EOF' > app/proguard-rules.pro
-          -keep class rikka.shizuku.** { *; }
-          -dontwarn rikka.shizuku.**
           -keep class com.example.bassapp.** { *; }
           EOF
 
@@ -125,13 +118,10 @@ jobs:
 
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-
-              <queries>
-                  <package android:name="moe.shizuku.privileged.api" />
-              </queries>
 
               <application
                   android:icon="@android:drawable/ic_media_play"
@@ -151,115 +141,10 @@ jobs:
                   <service
                       android:name=".FxService"
                       android:exported="false"
-                      android:foregroundServiceType="mediaPlayback" />
-
-                  <provider
-                      android:name="rikka.shizuku.ShizukuProvider"
-                      android:authorities="${applicationId}.shizuku"
-                      android:multiprocess="false"
-                      android:enabled="true"
-                      android:exported="true"
-                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+                      android:foregroundServiceType="mediaProjection|mediaPlayback" />
 
               </application>
           </manifest>
-          EOF
-
-          cat << 'EOF' > app/src/main/java/com/example/bassapp/Shim.kt
-          package com.example.bassapp
-
-          import android.content.pm.PackageManager
-          import rikka.shizuku.Shizuku
-
-          /**
-           * Thin wrapper over Shizuku: it runs our one-time privileged setup as the shell
-           * user, so the app never has to show the screen-capture consent dialog.
-           */
-          object Shim {
-
-              private var listener: Shizuku.OnRequestPermissionResultListener? = null
-
-              fun alive(): Boolean = try {
-                  Shizuku.pingBinder()
-              } catch (t: Throwable) {
-                  false
-              }
-
-              fun granted(): Boolean = try {
-                  alive() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-              } catch (t: Throwable) {
-                  false
-              }
-
-              fun onResult(cb: (Boolean) -> Unit) {
-                  off()
-                  val l = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
-                      cb(grantResult == PackageManager.PERMISSION_GRANTED)
-                  }
-                  listener = l
-                  Shizuku.addRequestPermissionResultListener(l)
-              }
-
-              fun off() {
-                  listener?.let {
-                      try { Shizuku.removeRequestPermissionResultListener(it) } catch (t: Throwable) {}
-                  }
-                  listener = null
-              }
-
-              fun request() {
-                  try {
-                      Shizuku.requestPermission(4242)
-                  } catch (t: Throwable) {
-                  }
-              }
-
-              /**
-               * Shizuku dropped its public newProcess() helper, so we reach the same call
-               * on the bundled Shizuku class. The class ships inside our own APK, so the
-               * method we look up is always the one compiled here.
-               */
-              private val newProcess: java.lang.reflect.Method? by lazy {
-                  try {
-                      Shizuku::class.java.getDeclaredMethod(
-                          "newProcess",
-                          Array<String>::class.java,
-                          Array<String>::class.java,
-                          String::class.java
-                      ).apply { isAccessible = true }
-                  } catch (t: Throwable) {
-                      null
-                  }
-              }
-
-              /** Run one shell command through Shizuku and return "exit=N output". */
-              fun sh(cmd: String): String {
-                  val m = newProcess ?: return "exit=? unsupported Shizuku version"
-                  return try {
-                      val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
-                      val out = p.inputStream.bufferedReader().readText()
-                      val err = p.errorStream.bufferedReader().readText()
-                      val code = p.waitFor()
-                      val text = (out + err).trim()
-                      if (text.isEmpty()) "exit=$code" else "exit=$code $text"
-                  } catch (t: Throwable) {
-                      "exit=? ${t.message ?: t.javaClass.simpleName}"
-                  }
-              }
-
-              /**
-               * The whole no-prompt setup:
-               * - CAPTURE_AUDIO_OUTPUT app-op: lets a normal app read REMOTE_SUBMIX
-               *   (the device output mix) without MediaProjection.
-               * - RECORD_AUDIO: granted quietly instead of asking.
-               */
-              fun grant(pkg: String): Boolean {
-                  val a = sh("appops set $pkg CAPTURE_AUDIO_OUTPUT allow")
-                  sh("pm grant $pkg android.permission.RECORD_AUDIO")
-                  val check = sh("appops get $pkg CAPTURE_AUDIO_OUTPUT")
-                  return check.contains("allow") || a.startsWith("exit=0")
-              }
-          }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/example/bassapp/Engine.kt
@@ -270,8 +155,10 @@ jobs:
           import android.media.AudioAttributes
           import android.media.AudioFormat
           import android.media.AudioRecord
+          import android.media.AudioPlaybackCaptureConfiguration
           import android.media.AudioTrack
           import android.media.MediaRecorder
+          import android.media.projection.MediaProjection
           import android.os.Handler
           import android.os.Looper
           import android.os.Process
@@ -403,6 +290,12 @@ jobs:
               private val voc = Bq()
               private val hi = Bq()
               private val lp = Bq()
+              private val sub = Bq()
+              private val fdSplit = Bq()
+
+              // previous high-band sample per channel, for the 2x oversampled clipper
+              private var phL = 0f
+              private var phR = 0f
 
               private var mode = 0 // 0 clean, 1 full distort, 2 sonic destructor
               private var pre = 1f
@@ -428,28 +321,33 @@ jobs:
                   if ("Vocal Boost" in fx) vo += 5.0
                   if ("Treble Boost" in fx) tr += 6.0
                   // Push every range evenly into the clipper so everything gets crunchy
-                  if (fd) { bass += 4.0; lm += 3.0; vo += 4.0; tr += 2.0 }
+                  if (fd) { bass += 6.0; lm += 3.0; vo += 4.0; tr += 2.0 }
                   if (de) { bass += 6.0; lm += 4.0; vo += 5.0; tr += 3.0 }
 
                   low.set(T_LOW, fs, 110.0, bass, 0.7)
+                  // Sub shelf gives Full Distort its weight without muddying the mids.
+                  if (fd || de) sub.set(T_LOW, fs, 62.0, if (fd) 3.5 else 5.0, 0.75)
+                  else sub.on = false
                   mid.set(T_PEAK, fs, 450.0, lm, 0.8)
                   voc.set(T_PEAK, fs, 2500.0, vo, 0.8)
                   hi.set(T_HIGH, fs, 6000.0, tr, 0.7)
 
                   mode = if (fd) 1 else if (de) 2 else 0
                   pre = when (mode) {
-                      1 -> (2.0 + d * 28.0).toFloat()
+                      1 -> (3.0 + d * 36.0).toFloat()
                       2 -> (4.0 + d * 90.0).toFloat()
                       else -> 1f
                   }
-                  if (mode != 0) lp.set(T_LP, fs, if (mode == 2) 6500.0 else 9500.0, 0.0, 0.707)
+                  if (mode != 0) lp.set(T_LP, fs, if (mode == 2) 6500.0 else 11000.0, 0.0, 0.707)
                   else lp.on = false
+                  // Full Distort splits the signal: clean lows, crunchy highs.
+                  if (mode == 1) fdSplit.set(T_LP, fs, 165.0, 0.0, 0.707) else fdSplit.on = false
 
                   width = if ("3D Surround" in fx) 1.7f else 1f
 
                   var g = c.volume / 100f
                   if ("Loud Mode" in fx) g *= 1.6f
-                  g *= when (mode) { 1 -> 0.7f; 2 -> 0.8f; else -> 1f }
+                  g *= when (mode) { 1 -> 0.62f; 2 -> 0.8f; else -> 1f }
                   outGain = g
               }
 
@@ -461,6 +359,17 @@ jobs:
                       val h = if (x > 1f) 1f else if (x < -1f) -1f else x
                       0.4f * t + 0.6f * h
                   }
+              }
+
+              /**
+               * Half-sample oversampled clipper: shaping at twice the rate and averaging the
+               * two points keeps the harmonic fizz off the top, so it stays crunchy but smooth.
+               */
+              private fun od(x: Float, prev: Float, g: Float): Float {
+                  val mid = (x + prev) * 0.5f
+                  val a = tanhF(mid * g + BIAS) - BIAS_OFF
+                  val b = tanhF(x * g + BIAS) - BIAS_OFF
+                  return 0.5f * (a + b)
               }
 
               private fun limit(x: Float): Float {
@@ -487,11 +396,31 @@ jobs:
                       var r = buf[i + 1]
 
                       if (low.on) { l = low.l(l); r = low.r(r) }
+                      if (sub.on) { l = sub.l(l); r = sub.r(r) }
                       if (mid.on) { l = mid.l(l); r = mid.r(r) }
                       if (voc.on) { l = voc.l(l); r = voc.r(r) }
                       if (hi.on) { l = hi.l(l); r = hi.r(r) }
 
-                      if (m != 0) {
+                      if (m == 1) {
+                          // Split-band overdrive: the top goes through the clipper, the bottom
+                          // stays clean and gets pushed, so it hits hard without turning to mush.
+                          val loL = fdSplit.l(l)
+                          val loR = fdSplit.r(r)
+                          val hiL = l - loL
+                          val hiR = r - loR
+                          val dL = od(hiL, phL, g)
+                          val dR = od(hiR, phR, g)
+                          phL = hiL
+                          phR = hiR
+                          l = dL * 0.80f + hiL * 0.12f + loL
+                          r = dR * 0.80f + hiR * 0.12f + loR
+
+                          val yl = l - dxl + 0.9995f * dyl
+                          dxl = l; dyl = yl; l = yl
+                          val yr = r - dxr + 0.9995f * dyr
+                          dxr = r; dyr = yr; r = yr
+                          if (lp.on) { l = lp.l(l); r = lp.r(r) }
+                      } else if (m == 2) {
                           l = shape(l * g)
                           r = shape(r * g)
                           // DC blocker (asymmetric clipping creates offset)
@@ -517,11 +446,16 @@ jobs:
           }
 
           /**
-           * Capture thread. Reads the device output mix through the REMOTE_SUBMIX input,
-           * which needs no screen-capture prompt: the only gate is the CAPTURE_AUDIO_OUTPUT
-           * app-op that Shizuku grants us.
+           * Capture thread. Two ways in:
+           *  - MODE_PROJECTION: the system capture consent, then AudioPlaybackCapture.
+           *  - MODE_SUBMIX: the device output mix straight away, for phones/ROMs that allow it.
+           * Both feed the same DSP.
            */
-          private class Runner(private val dsp: Dsp) : Thread("fx-audio") {
+          private class Runner(
+              private val mode: Int,
+              private val proj: MediaProjection?,
+              private val dsp: Dsp
+          ) : Thread("fx-audio") {
 
               @Volatile var quit = false
 
@@ -541,14 +475,26 @@ jobs:
                           RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_FLOAT
                       )
 
-                      rec = AudioRecord.Builder()
-                          .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                      val builder = AudioRecord.Builder()
                           .setAudioFormat(inFmt)
                           .setBufferSizeInBytes(maxOf(minIn, CHUNK * 2 * 4 * 3))
-                          .build()
+
+                      if (mode == Engine.MODE_PROJECTION && proj != null) {
+                          val capCfg = AudioPlaybackCaptureConfiguration.Builder(proj)
+                              .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                              .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                              .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                              .excludeUid(Process.myUid())
+                              .build()
+                          builder.setAudioPlaybackCaptureConfig(capCfg)
+                      } else {
+                          builder.setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                      }
+
+                      rec = builder.build()
 
                       if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                          throw IllegalStateException("REMOTE_SUBMIX capture was refused")
+                          throw IllegalStateException("this phone refused the capture source")
                       }
 
                       val outFmt = AudioFormat.Builder()
@@ -585,7 +531,7 @@ jobs:
 
                       while (!quit) {
                           val n = rec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
-                          if (n < 0) throw IllegalStateException("Capture error ($n)")
+                          if (n < 0) throw IllegalStateException("capture error ($n)")
                           if (n == 0) continue
 
                           var pk = 0f
@@ -605,7 +551,7 @@ jobs:
                           if (st != state) {
                               state = st
                               Engine.status = if (st == 1) "Processing audio live"
-                              else "Running, but no audio captured. Play something (some apps block capture)."
+                              else "Running, but no audio yet. Start something playing."
                           }
 
                           if (has || silent <= 50) trk.write(buf, 0, n, AudioTrack.WRITE_BLOCKING)
@@ -619,21 +565,26 @@ jobs:
                       try { trk?.release() } catch (_: Throwable) {}
                   }
 
-                  if (!quit && error != null) Engine.died("Capture failed: $error")
+                  if (!quit && error != null) Engine.died(error)
               }
           }
 
           object Engine {
+              const val MODE_SUBMIX = 0
+              const val MODE_PROJECTION = 1
+
               @Volatile var running = false
               @Volatile var volume = 100
               @Volatile var drive = 70
               @Volatile var active: Set<String> = emptySet()
               @Volatile var status = "Engine is off."
               @Volatile var onDead: Runnable? = null
+              @Volatile var mode = MODE_SUBMIX
 
               private val main = Handler(Looper.getMainLooper())
               private val dsp = Dsp(RATE.toDouble())
               private var runner: Runner? = null
+              private var proj: MediaProjection? = null
               private var prefs: SharedPreferences? = null
 
               private val saveTask = Runnable {
@@ -679,12 +630,40 @@ jobs:
                   applyAll()
               }
 
-              fun start() {
+              /**
+               * Can this phone hand us the output mix with no consent screen? Most retail
+               * phones say no (the permission behind it is signature-only); if it says yes
+               * the engine starts with no prompt at all.
+               */
+              fun canSubmix(): Boolean {
+                  var r: AudioRecord? = null
+                  return try {
+                      val fmt = AudioFormat.Builder()
+                          .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                          .setSampleRate(RATE)
+                          .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                          .build()
+                      r = AudioRecord.Builder()
+                          .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                          .setAudioFormat(fmt)
+                          .setBufferSizeInBytes(CHUNK * 2 * 4 * 2)
+                          .build()
+                      r.state == AudioRecord.STATE_INITIALIZED
+                  } catch (t: Throwable) {
+                      false
+                  } finally {
+                      try { r?.release() } catch (_: Throwable) {}
+                  }
+              }
+
+              fun start(m: Int, p: MediaProjection? = null) {
                   halt()
+                  mode = m
+                  proj = p
                   dsp.pending = Cfg(volume, drive, active)
                   running = true
                   status = "Starting..."
-                  val r = Runner(dsp)
+                  val r = Runner(m, p, dsp)
                   runner = r
                   r.start()
               }
@@ -694,6 +673,11 @@ jobs:
                   val r = runner
                   runner = null
                   if (r != null) r.quit = true
+                  if (mode == MODE_PROJECTION) {
+                      // a MediaProjection must be released when capture stops
+                      try { proj?.stop() } catch (_: Throwable) {}
+                  }
+                  proj = null
               }
 
               fun stop() {
@@ -721,7 +705,12 @@ jobs:
           import android.app.Service
           import android.content.Intent
           import android.content.pm.ServiceInfo
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
           import android.os.IBinder
+          import android.os.Looper
           import androidx.core.app.NotificationCompat
           import androidx.core.app.ServiceCompat
 
@@ -749,12 +738,55 @@ jobs:
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  ServiceCompat.startForeground(
-                      this, 1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                  )
+                  val mode = intent?.getIntExtra("mode", Engine.MODE_SUBMIX) ?: Engine.MODE_SUBMIX
+
+                  if (mode == Engine.MODE_PROJECTION) {
+                      ServiceCompat.startForeground(
+                          this, 1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                      )
+                  } else {
+                      ServiceCompat.startForeground(
+                          this, 1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                      )
+                  }
+
+                  val p: MediaProjection? = if (mode == Engine.MODE_PROJECTION) {
+                      val code = intent?.getIntExtra("code", 0) ?: 0
+                      @Suppress("DEPRECATION")
+                      val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                          intent?.getParcelableExtra("data", Intent::class.java)
+                      } else {
+                          intent?.getParcelableExtra("data")
+                      }
+                      if (data == null) {
+                          Engine.stop()
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                      val mpm = getSystemService(MediaProjectionManager::class.java)
+                      val proj: MediaProjection? = try {
+                          mpm.getMediaProjection(code, data)
+                      } catch (_: Throwable) {
+                          null
+                      }
+                      if (proj == null) {
+                          Engine.status = "The screen-capture permission expired. Tap Start again."
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                      proj.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              Engine.stop()
+                              stopSelf()
+                          }
+                      }, Handler(Looper.getMainLooper()))
+                      proj
+                  } else {
+                      null
+                  }
 
                   Engine.onDead = Runnable { stopSelf() }
-                  Engine.start()
+                  Engine.start(mode, p)
                   return START_NOT_STICKY
               }
 
@@ -778,6 +810,8 @@ jobs:
           import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.media.projection.MediaProjectionConfig
+          import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
@@ -821,9 +855,6 @@ jobs:
               private lateinit var info: TextView
               private lateinit var btnPower: Button
               private lateinit var keepCard: LinearLayout
-              private lateinit var shimCard: LinearLayout
-              private lateinit var shimTxt: TextView
-              private lateinit var btnShim: Button
               private lateinit var pillOnBg: GradientDrawable
               private lateinit var pillOffBg: GradientDrawable
               private lateinit var btnOnBg: GradientDrawable
@@ -851,17 +882,34 @@ jobs:
 
               private val micPerm =
                   registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-                      if (ok) ensureCapture { startEngine() }
+                      if (ok) beginStart()
                       else {
-                          Engine.status = "Microphone permission is needed to capture app audio."
+                          Engine.status = "Microphone access is what lets the app read audio."
                           refresh()
                       }
+                  }
+
+              private val projLauncher =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                      val data = r.data
+                      if (r.resultCode == RESULT_OK && data != null) {
+                          val i = Intent(this, FxService::class.java)
+                              .putExtra("mode", Engine.MODE_PROJECTION)
+                              .putExtra("code", r.resultCode)
+                              .putExtra("data", data)
+                          ContextCompat.startForegroundService(this, i)
+                          Engine.status = "Starting..."
+                      } else {
+                          Engine.status = "Capture permission was denied."
+                      }
+                      refresh()
+                      handler.postDelayed({ refresh() }, 500)
+                      handler.postDelayed({ refresh() }, 1500)
                   }
 
               private val ticker = object : Runnable {
                   override fun run() {
                       refresh()
-                      refreshShim()
                       handler.postDelayed(this, 2000)
                   }
               }
@@ -931,94 +979,44 @@ jobs:
                   return b
               }
 
-              // ---- Shizuku ----------------------------------------------------------
+              // ---- starting ---------------------------------------------------------
 
-              private fun startEngine() {
-                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                      != PackageManager.PERMISSION_GRANTED
-                  ) {
-                      micPerm.launch(Manifest.permission.RECORD_AUDIO)
-                      return
-                  }
-                  ContextCompat.startForegroundService(this, Intent(this, FxService::class.java))
-                  Engine.status = "Starting..."
-                  refresh()
-              }
-
-              /** Ask Shizuku for permission if needed, apply the grants, then run `then`. */
-              private fun ensureCapture(then: () -> Unit) {
+              private fun beginStart() {
                   if (busy) return
-                  if (!Shim.alive()) {
-                      Engine.status = "Shizuku is not running. Install Shizuku and start it (wireless debugging or root)."
-                      refresh()
-                      refreshShim()
-                      return
-                  }
                   busy = true
-                  if (Shim.granted()) {
-                      applyGrants(then)
-                      return
-                  }
-                  Shim.onResult { ok ->
-                      busy = false
-                      if (ok) {
-                          busy = true
-                          applyGrants(then)
-                      } else {
-                          Engine.status = "Shizuku permission was denied. Tap Enable again and allow it."
-                          refresh()
-                          refreshShim()
-                      }
-                  }
-                  Shim.request()
-              }
-
-              private fun applyGrants(then: () -> Unit) {
-                  Engine.status = "Applying Shizuku grants..."
+                  Engine.status = "Checking capture..."
                   refresh()
                   Thread {
-                      val pkg: String = packageName
-                      val ok = Shim.grant(pkg)
+                      val direct = Engine.canSubmix()
                       handler.post {
                           busy = false
-                          if (ok) {
-                              Engine.status = "Capture enabled, no screen prompt needed."
-                              then()
-                          } else {
-                              Engine.status = "Shizuku could not apply the grants. Keep Shizuku running and try again."
-                          }
-                          refresh()
-                          refreshShim()
+                          if (direct) startWithMode(Engine.MODE_SUBMIX) else askForCapture()
                       }
                   }.start()
               }
 
-              private fun refreshShim() {
-                  if (!::shimTxt.isInitialized) return
-                  val text: String
-                  val action: String
-                  when {
-                      !Shim.alive() -> {
-                          text = "Shizuku not detected. Install it, start it, then come back."
-                          action = "Open Shizuku"
-                      }
-                      !Shim.granted() -> {
-                          text = "Shizuku is running. Allow this app, then capture works with no prompt."
-                          action = "Allow Shizuku access"
-                      }
-                      else -> {
-                          text = "Connected. Capture runs through Shizuku, no screen-share dialog."
-                          action = "Re-apply grants"
-                      }
-                  }
-                  if (shimTxt.text != text) shimTxt.text = text
-                  if (btnShim.text != action) btnShim.text = action
+              private fun startWithMode(mode: Int) {
+                  val i = Intent(this, FxService::class.java).putExtra("mode", mode)
+                  ContextCompat.startForegroundService(this, i)
+                  Engine.status = "Starting..."
+                  refresh()
               }
 
-              private fun openShizuku() {
-                  val intent = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                  if (intent != null) {
-                      try { startActivity(intent) } catch (_: Throwable) {}
+              /** No prompt-free route on this phone, so ask the system for the capture token. */
+              private fun askForCapture() {
+                  Engine.status = "Confirm the capture prompt to start."
+                  refresh()
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  val intent = if (Build.VERSION.SDK_INT >= 34) {
+                      mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                  } else {
+                      mpm.createScreenCaptureIntent()
+                  }
+                  try {
+                      projLauncher.launch(intent)
+                  } catch (t: Throwable) {
+                      Engine.status = "This phone would not open the capture prompt."
+                      refresh()
                   }
               }
 
@@ -1074,7 +1072,7 @@ jobs:
                   info.setPadding(0, dp(10), 0, 0)
                   hero.addView(info)
                   val how = tv(
-                      "No screen-share prompt: audio is captured through Shizuku. Then play anything.",
+                      "Android asks once to confirm audio capture. Nothing on your screen is recorded or stored.",
                       11f, DIM
                   )
                   how.gravity = Gravity.CENTER
@@ -1087,31 +1085,14 @@ jobs:
                           stopService(Intent(this, FxService::class.java))
                           Engine.stop()
                           refresh()
+                      } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED
+                      ) {
+                          micPerm.launch(Manifest.permission.RECORD_AUDIO)
                       } else {
-                          ensureCapture { startEngine() }
+                          beginStart()
                       }
                   }
-
-                  // Shizuku card
-                  shimCard = card()
-                  shimCard.addView(label("SHIZUKU"))
-                  shimTxt = tv("", 12f, MUTED)
-                  shimTxt.setPadding(0, dp(8), 0, 0)
-                  shimCard.addView(shimTxt)
-                  btnShim = plainButton("Allow Shizuku access")
-                  btnShim.background = box(BG, 16, Color.parseColor("#44444A"))
-                  val shlp = LinearLayout.LayoutParams(-1, dp(48))
-                  shlp.topMargin = dp(12)
-                  btnShim.layoutParams = shlp
-                  btnShim.setOnClickListener {
-                      when {
-                          !Shim.alive() -> openShizuku()
-                          !Shim.granted() -> ensureCapture { }
-                          else -> ensureCapture { }
-                      }
-                  }
-                  shimCard.addView(btnShim)
-                  root.addView(shimCard)
 
                   // Volume card
                   val volCard = card()
@@ -1249,7 +1230,6 @@ jobs:
 
                   refreshTiles()
                   refresh()
-                  refreshShim()
               }
 
               private fun refreshTiles() {
@@ -1303,18 +1283,12 @@ jobs:
               override fun onResume() {
                   super.onResume()
                   updateKeepCard()
-                  refreshShim()
                   handler.post(ticker)
               }
 
               override fun onPause() {
                   handler.removeCallbacks(ticker)
                   super.onPause()
-              }
-
-              override fun onDestroy() {
-                  Shim.off()
-                  super.onDestroy()
               }
           }
           EOF
