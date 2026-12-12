@@ -1,3 +1,4 @@
+
 name: Build APK
 
 on:
@@ -70,8 +71,8 @@ jobs:
                   applicationId = "com.example.bassapp"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 14
-                  versionName = "14.0"
+                  versionCode = 15
+                  versionName = "15.0"
               }
 
               buildTypes {
@@ -116,7 +117,9 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -140,213 +143,10 @@ jobs:
                   <service
                       android:name=".FxService"
                       android:exported="false"
-                      android:foregroundServiceType="mediaPlayback" />
+                      android:foregroundServiceType="mediaProjection|mediaPlayback" />
 
               </application>
           </manifest>
-          EOF
-
-          cat << 'EOF' > app/src/main/java/com/example/bassapp/SysFx.kt
-          package com.example.bassapp
-
-          import android.media.audiofx.BassBoost
-          import android.media.audiofx.DynamicsProcessing
-          import android.media.audiofx.Equalizer
-          import android.media.audiofx.LoudnessEnhancer
-          import android.media.audiofx.Virtualizer
-
-          /**
-           * Everything runs on the device's own output mix (audio session 0). Android gates
-           * that on MODIFY_AUDIO_SETTINGS, a normal permission: no capture consent, no screen
-           * sharing, no root, and no second copy of the audio because nothing is replayed.
-           *
-           * Distortion is made by slamming the mix into the platform's dynamics stage:
-           * heavy input gain, a fast limiter and a hard compressor flatten the waveform on
-           * the way in, which is what gives it the ripped, saturated edge.
-           */
-          object SysFx {
-
-              private var bass: BassBoost? = null
-              private var eq: Equalizer? = null
-              private var loud: LoudnessEnhancer? = null
-              private var virt: Virtualizer? = null
-              private var dyn: DynamicsProcessing? = null
-
-              private var preEqBands = 0
-              private var mbcBands = 0
-              private var saturator = false
-              private var eqLo = -1500
-              private var eqHi = 1500
-
-              @Volatile var open = false
-              @Volatile var status = "Sound engine is off."
-
-              private fun drop() {
-                  runCatching { bass?.enabled = false; bass?.release() }
-                  runCatching { eq?.enabled = false; eq?.release() }
-                  runCatching { loud?.enabled = false; loud?.release() }
-                  runCatching { virt?.enabled = false; virt?.release() }
-                  runCatching { dyn?.enabled = false; dyn?.release() }
-                  bass = null
-                  eq = null
-                  loud = null
-                  virt = null
-                  dyn = null
-                  open = false
-              }
-
-              fun start(): Boolean {
-                  drop()
-                  bass = runCatching { BassBoost(0, 0) }.getOrNull()
-                  eq = runCatching { Equalizer(0, 0) }.getOrNull()
-                  loud = runCatching { LoudnessEnhancer(0) }.getOrNull()
-                  virt = runCatching { Virtualizer(0, 0) }.getOrNull()
-
-                  dyn = runCatching {
-                      val d = DynamicsProcessing(0)
-                      val cfg = d.config
-                      preEqBands = cfg.preEqBandCount
-                      mbcBands = cfg.mbcBandCount
-                      d
-                  }.getOrNull()
-
-                  eq = eq?.also {
-                      runCatching {
-                          val range = it.bandLevelRange
-                          eqLo = range[0].toInt()
-                          eqHi = range[1].toInt()
-                      }
-                  }
-
-                  // A limiter that actually took the parameters is the only saturator the
-                  // platform offers outside capture.
-                  saturator = false
-                  dyn?.let { d ->
-                      saturator = runCatching {
-                          d.setInputGainAllChannelsTo(0f)
-                          d.setLimiterAllChannelsTo(
-                              DynamicsProcessing.Limiter(true, true, 0, 0.2f, 40f, 20f, -6f, 0f)
-                          )
-                          d.enabled = true
-                          d.hasControl()
-                      }.getOrDefault(false)
-                      if (!saturator) runCatching { d.enabled = false }
-                  }
-
-                  val any = bass != null || eq != null || loud != null || virt != null || dyn != null
-                  open = any
-                  status = when {
-                      !any -> "This phone refused every system effect."
-                      saturator -> "Live: bass, EQ, loudness and the mixer's limiter."
-                      else -> "Live: bass, EQ, loudness. This phone has no mixer saturator."
-                  }
-                  return any
-              }
-
-              fun stop() {
-                  drop()
-                  status = "Sound engine is off."
-              }
-
-              private fun lvl(mb: Int) = mb.coerceIn(eqLo, eqHi).toShort()
-
-              fun apply(volume: Int, drive: Int, fx: Set<String>) {
-                  if (!open) return
-
-                  val bassOn = "Bass Boost" in fx
-                  val dist = "Full Distort" in fx
-                  val crunch = "Sonic Destructor" in fx
-                  val d = drive / 100f
-
-                  // --- low end -------------------------------------------------------
-                  runCatching {
-                      bass?.apply {
-                          setStrength(if (bassOn || dist || crunch) (700 + (drive * 3)).coerceIn(700, 1000).toShort() else 0.toShort())
-                          enabled = bassOn || dist || crunch
-                      }
-                  }
-
-                  runCatching {
-                      val e = eq ?: return@runCatching
-                      val bands = e.numberOfBands.toInt()
-                      val treb = "Treble Boost" in fx
-                      val voc = "Vocal Boost" in fx
-                      for (b in 0 until bands) {
-                          val level: Short = when {
-                              b == 0 -> when {
-                                  crunch -> lvl(1200)
-                                  dist -> lvl(1100)
-                                  bassOn -> lvl(800 + (drive * 3))
-                                  else -> lvl(0)
-                              }
-                              b == 1 -> when {
-                                  crunch -> lvl(900)
-                                  dist -> lvl(800)
-                                  bassOn -> lvl(600)
-                                  else -> lvl(0)
-                              }
-                              b == 2 -> if (voc) lvl(500) else if (dist || crunch) lvl(300) else lvl(0)
-                              else -> if (treb || dist || crunch) lvl(700) else lvl(0)
-                          }
-                          e.setBandLevel(b.toShort(), level)
-                      }
-                      e.enabled = bands > 0
-                  }
-
-                  runCatching {
-                      virt?.apply {
-                          val on = "3D Surround" in fx
-                          setStrength(if (on) 900.toShort() else 0.toShort())
-                          enabled = on
-                      }
-                  }
-
-                  // --- saturation ----------------------------------------------------
-                  runCatching {
-                      val p = dyn ?: return@runCatching
-                      if (!dist && !crunch) {
-                          p.setInputGainAllChannelsTo(0f)
-                          p.setLimiterAllChannelsTo(DynamicsProcessing.Limiter(true, false, 0, 1f, 60f, 1f, 0f, 0f))
-                      } else {
-                          // more drive = more push into the wall
-                          val gain = if (crunch) 26f + d * 8f else 18f + d * 8f
-                          val threshold = if (crunch) -2f else -4f
-                          val ratio = if (crunch) 60f else 30f
-                          val post = if (crunch) 10f else 6f
-
-                          p.setInputGainAllChannelsTo(gain.coerceIn(0f, 30f))
-                          p.setLimiterAllChannelsTo(
-                              DynamicsProcessing.Limiter(true, true, 0, 0.05f, 30f, ratio, threshold, post)
-                          )
-
-                          // keep the bottom fat while everything above is being crushed
-                          for (b in 0 until preEqBands) {
-                              val g = when (b) {
-                                  0 -> if (crunch) 12f else 12f
-                                  1 -> if (crunch) 10f else 9f
-                                  2 -> if (crunch) 6f else 4f
-                                  else -> if (crunch) 5f else 3f
-                              }
-                              val band = runCatching { p.getPreEqBandByChannelIndex(0, b) }.getOrNull() ?: continue
-                              band.gain = g
-                              runCatching { p.setPreEqBandAllChannelsTo(b, band) }
-                          }
-                      }
-                  }
-
-                  // --- loudness ------------------------------------------------------
-                  runCatching {
-                      val le = loud ?: return@runCatching
-                      var target = 0
-                      if (volume > 100) target += (volume - 100) * 8
-                      if ("Loud Mode" in fx) target += 500
-                      if (dist) target += if (saturator) 250 else 900
-                      if (crunch) target += if (saturator) 400 else 1200
-                      le.setTargetGain(target.coerceIn(0, 2000))
-                      le.enabled = target > 0
-                  }
-              }
-          }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/example/bassapp/Engine.kt
@@ -354,14 +154,469 @@ jobs:
 
           import android.content.Context
           import android.content.SharedPreferences
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioManager
+          import android.media.AudioRecord
+          import android.media.AudioPlaybackCaptureConfiguration
+          import android.media.AudioTrack
+          import android.media.MediaRecorder
+          import android.media.projection.MediaProjection
           import android.os.Handler
           import android.os.Looper
+          import android.os.Process
+          import kotlin.math.PI
+          import kotlin.math.abs
+          import kotlin.math.cos
+          import kotlin.math.pow
+          import kotlin.math.sin
+          import kotlin.math.sqrt
+
+          private const val RATE = 48000
+          private const val CHUNK = 960 // frames per block (20 ms)
+
+          private const val T_PEAK = 0
+          private const val T_LOW = 1
+          private const val T_HIGH = 2
+          private const val T_LP = 3
+
+          private const val BIAS = 0.25f
+
+          /** Smooth, cheap tanh approximation. */
+          private fun tanhF(x: Float): Float {
+              if (x > 3f) return 1f
+              if (x < -3f) return -1f
+              val x2 = x * x
+              return x * (27f + x2) / (27f + 9f * x2)
+          }
+
+          private val BIAS_OFF = tanhF(BIAS)
+
+          class Cfg(val volume: Int, val drive: Int, val fx: Set<String>)
+
+          /** Stereo biquad filter (RBJ cookbook). */
+          class Bq {
+              @JvmField var on = false
+              private var b0 = 1f
+              private var b1 = 0f
+              private var b2 = 0f
+              private var a1 = 0f
+              private var a2 = 0f
+              private var l1 = 0f
+              private var l2 = 0f
+              private var r1 = 0f
+              private var r2 = 0f
+
+              fun set(type: Int, fs: Double, f: Double, db: Double, q: Double) {
+                  if (type != T_LP && abs(db) < 0.05) {
+                      on = false
+                      return
+                  }
+                  val a = 10.0.pow(db / 40.0)
+                  val w = 2.0 * PI * f / fs
+                  val cw = cos(w)
+                  val sw = sin(w)
+                  val nb0: Double
+                  val nb1: Double
+                  val nb2: Double
+                  val a0: Double
+                  val na1: Double
+                  val na2: Double
+                  when (type) {
+                      T_PEAK -> {
+                          val al = sw / (2.0 * q)
+                          nb0 = 1.0 + al * a
+                          nb1 = -2.0 * cw
+                          nb2 = 1.0 - al * a
+                          a0 = 1.0 + al / a
+                          na1 = -2.0 * cw
+                          na2 = 1.0 - al / a
+                      }
+                      T_LOW -> {
+                          val beta = 2.0 * sqrt(a) * (sw / 2.0 * sqrt(2.0))
+                          nb0 = a * ((a + 1) - (a - 1) * cw + beta)
+                          nb1 = 2.0 * a * ((a - 1) - (a + 1) * cw)
+                          nb2 = a * ((a + 1) - (a - 1) * cw - beta)
+                          a0 = (a + 1) + (a - 1) * cw + beta
+                          na1 = -2.0 * ((a - 1) + (a + 1) * cw)
+                          na2 = (a + 1) + (a - 1) * cw - beta
+                      }
+                      T_HIGH -> {
+                          val beta = 2.0 * sqrt(a) * (sw / 2.0 * sqrt(2.0))
+                          nb0 = a * ((a + 1) + (a - 1) * cw + beta)
+                          nb1 = -2.0 * a * ((a - 1) + (a + 1) * cw)
+                          nb2 = a * ((a + 1) + (a - 1) * cw - beta)
+                          a0 = (a + 1) - (a - 1) * cw + beta
+                          na1 = 2.0 * ((a - 1) - (a + 1) * cw)
+                          na2 = (a + 1) - (a - 1) * cw - beta
+                      }
+                      else -> {
+                          val al = sw / (2.0 * q)
+                          nb0 = (1.0 - cw) / 2.0
+                          nb1 = 1.0 - cw
+                          nb2 = (1.0 - cw) / 2.0
+                          a0 = 1.0 + al
+                          na1 = -2.0 * cw
+                          na2 = 1.0 - al
+                      }
+                  }
+                  b0 = (nb0 / a0).toFloat()
+                  b1 = (nb1 / a0).toFloat()
+                  b2 = (nb2 / a0).toFloat()
+                  a1 = (na1 / a0).toFloat()
+                  a2 = (na2 / a0).toFloat()
+                  on = true
+              }
+
+              fun l(x: Float): Float {
+                  val y = b0 * x + l1
+                  l1 = b1 * x - a1 * y + l2
+                  l2 = b2 * x - a2 * y
+                  return y
+              }
+
+              fun r(x: Float): Float {
+                  val y = b0 * x + r1
+                  r1 = b1 * x - a1 * y + r2
+                  r2 = b2 * x - a2 * y
+                  return y
+              }
+          }
+
+          /** The whole sound chain. Only ever runs on the audio thread. */
+          class Dsp(private val fs: Double) {
+              @Volatile var pending: Cfg? = null
+              private var applied: Cfg? = null
+
+              private val low = Bq()
+              private val mid = Bq()
+              private val voc = Bq()
+              private val hi = Bq()
+              private val lp = Bq()
+              private val sub = Bq()
+              private val fdSplit = Bq()
+
+              // previous high-band sample per channel, for the 2x oversampled clipper
+              private var phL = 0f
+              private var phR = 0f
+
+              private var mode = 0 // 0 clean, 1 full distort, 2 sonic destructor
+              private var pre = 1f
+              private var outGain = 1f
+              private var width = 1f
+
+              private var dxl = 0f
+              private var dyl = 0f
+              private var dxr = 0f
+              private var dyr = 0f
+
+              private fun rebuild(c: Cfg) {
+                  val fx = c.fx
+                  val d = c.drive / 100.0
+                  val fd = "Full Distort" in fx
+                  val de = "Sonic Destructor" in fx
+
+                  var bass = 0.0
+                  var lm = 0.0
+                  var vo = 0.0
+                  var tr = 0.0
+                  if ("Bass Boost" in fx) bass += 8.0
+                  if ("Vocal Boost" in fx) vo += 5.0
+                  if ("Treble Boost" in fx) tr += 6.0
+                  // Push every range evenly into the clipper so everything gets crunchy
+                  if (fd) { bass += 6.0; lm += 3.0; vo += 4.0; tr += 2.0 }
+                  if (de) { bass += 6.0; lm += 4.0; vo += 5.0; tr += 3.0 }
+
+                  low.set(T_LOW, fs, 110.0, bass, 0.7)
+                  // Sub shelf gives Full Distort its weight without muddying the mids.
+                  if (fd || de) sub.set(T_LOW, fs, 62.0, if (fd) 3.5 else 5.0, 0.75)
+                  else sub.on = false
+                  mid.set(T_PEAK, fs, 450.0, lm, 0.8)
+                  voc.set(T_PEAK, fs, 2500.0, vo, 0.8)
+                  hi.set(T_HIGH, fs, 6000.0, tr, 0.7)
+
+                  mode = if (fd) 1 else if (de) 2 else 0
+                  pre = when (mode) {
+                      1 -> (3.0 + d * 36.0).toFloat()
+                      2 -> (4.0 + d * 90.0).toFloat()
+                      else -> 1f
+                  }
+                  if (mode != 0) lp.set(T_LP, fs, if (mode == 2) 6500.0 else 11000.0, 0.0, 0.707)
+                  else lp.on = false
+                  // Full Distort splits the signal: clean lows, crunchy highs.
+                  if (mode == 1) fdSplit.set(T_LP, fs, 165.0, 0.0, 0.707) else fdSplit.on = false
+
+                  width = if ("3D Surround" in fx) 1.7f else 1f
+
+                  var g = c.volume / 100f
+                  if ("Loud Mode" in fx) g *= 1.6f
+                  g *= when (mode) { 1 -> 0.62f; 2 -> 0.8f; else -> 1f }
+                  outGain = g
+              }
+
+              private fun shape(x: Float): Float {
+                  return if (mode == 1) {
+                      tanhF(x + BIAS) - BIAS_OFF
+                  } else {
+                      val t = tanhF(x)
+                      val h = if (x > 1f) 1f else if (x < -1f) -1f else x
+                      0.4f * t + 0.6f * h
+                  }
+              }
+
+              /**
+               * Half-sample oversampled clipper: shaping at twice the rate and averaging the
+               * two points keeps the harmonic fizz off the top, so it stays crunchy but smooth.
+               */
+              private fun od(x: Float, prev: Float, g: Float): Float {
+                  val mid = (x + prev) * 0.5f
+                  val a = tanhF(mid * g + BIAS) - BIAS_OFF
+                  val b = tanhF(x * g + BIAS) - BIAS_OFF
+                  return 0.5f * (a + b)
+              }
+
+              private fun limit(x: Float): Float {
+                  val a = if (x < 0f) -x else x
+                  if (a < 0.8f) return x
+                  val s = 0.8f + 0.2f * tanhF((a - 0.8f) * 5f)
+                  return if (x < 0f) -s else s
+              }
+
+              fun process(buf: FloatArray, n: Int) {
+                  val c = pending
+                  if (c !== applied && c != null) {
+                      applied = c
+                      rebuild(c)
+                  }
+
+                  val m = mode
+                  val g = pre
+                  val og = outGain
+                  val w = width
+                  var i = 0
+                  while (i + 1 < n) {
+                      var l = buf[i]
+                      var r = buf[i + 1]
+
+                      if (low.on) { l = low.l(l); r = low.r(r) }
+                      if (sub.on) { l = sub.l(l); r = sub.r(r) }
+                      if (mid.on) { l = mid.l(l); r = mid.r(r) }
+                      if (voc.on) { l = voc.l(l); r = voc.r(r) }
+                      if (hi.on) { l = hi.l(l); r = hi.r(r) }
+
+                      if (m == 1) {
+                          // Split-band overdrive: the top goes through the clipper, the bottom
+                          // stays clean and gets pushed, so it hits hard without turning to mush.
+                          val loL = fdSplit.l(l)
+                          val loR = fdSplit.r(r)
+                          val hiL = l - loL
+                          val hiR = r - loR
+                          val dL = od(hiL, phL, g)
+                          val dR = od(hiR, phR, g)
+                          phL = hiL
+                          phR = hiR
+                          l = dL * 0.80f + hiL * 0.12f + loL
+                          r = dR * 0.80f + hiR * 0.12f + loR
+
+                          val yl = l - dxl + 0.9995f * dyl
+                          dxl = l; dyl = yl; l = yl
+                          val yr = r - dxr + 0.9995f * dyr
+                          dxr = r; dyr = yr; r = yr
+                          if (lp.on) { l = lp.l(l); r = lp.r(r) }
+                      } else if (m == 2) {
+                          l = shape(l * g)
+                          r = shape(r * g)
+                          // DC blocker (asymmetric clipping creates offset)
+                          val yl = l - dxl + 0.9995f * dyl
+                          dxl = l; dyl = yl; l = yl
+                          val yr = r - dxr + 0.9995f * dyr
+                          dxr = r; dyr = yr; r = yr
+                          if (lp.on) { l = lp.l(l); r = lp.r(r) }
+                      }
+
+                      if (w != 1f) {
+                          val mm = (l + r) * 0.5f
+                          val ss = (l - r) * 0.5f * w
+                          l = mm + ss
+                          r = mm - ss
+                      }
+
+                      buf[i] = limit(l * og)
+                      buf[i + 1] = limit(r * og)
+                      i += 2
+                  }
+              }
+          }
 
           /**
-           * Facade over the sound chain. Everything now runs on the device's own output mix,
-           * so there is nothing to capture: no consent screen, no second copy of the audio.
+           * Capture thread. Two ways in:
+           *  - MODE_PROJECTION: the system capture consent, then AudioPlaybackCapture.
+           *  - MODE_SUBMIX: the device output mix straight away, for phones/ROMs that allow it.
+           * Both feed the same DSP.
            */
+          private class Runner(
+              private val mode: Int,
+              private val proj: MediaProjection?,
+              private val dsp: Dsp
+          ) : Thread("fx-audio") {
+
+              @Volatile var quit = false
+
+              override fun run() {
+                  Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                  var rec: AudioRecord? = null
+                  var trk: AudioTrack? = null
+                  var error: String? = null
+                  try {
+                      val inFmt = AudioFormat.Builder()
+                          .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                          .setSampleRate(RATE)
+                          .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                          .build()
+
+                      val minIn = AudioRecord.getMinBufferSize(
+                          RATE, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_FLOAT
+                      )
+
+                      val builder = AudioRecord.Builder()
+                          .setAudioFormat(inFmt)
+                          .setBufferSizeInBytes(maxOf(minIn, CHUNK * 2 * 4 * 3))
+
+                      if (mode == Engine.MODE_PROJECTION && proj != null) {
+                          val capCfg = AudioPlaybackCaptureConfiguration.Builder(proj)
+                              .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                              .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                              .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                              .excludeUid(Process.myUid())
+                              .build()
+                          builder.setAudioPlaybackCaptureConfig(capCfg)
+                      } else {
+                          builder.setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                      }
+
+                      rec = builder.build()
+
+                      if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                          throw IllegalStateException("this phone refused the capture source")
+                      }
+
+                      val outFmt = AudioFormat.Builder()
+                          .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                          .setSampleRate(RATE)
+                          .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                          .build()
+
+                      val minOut = AudioTrack.getMinBufferSize(
+                          RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT
+                      )
+
+                      trk = AudioTrack.Builder()
+                          .setAudioAttributes(
+                              AudioAttributes.Builder()
+                                  // A different usage than the captured one, so the mix we
+                                  // read never contains our own output. Accessibility also
+                                  // keeps playing while the music stream is muted.
+                                  .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                  .setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_NONE)
+                                  .build()
+                          )
+                          .setAudioFormat(outFmt)
+                          .setTransferMode(AudioTrack.MODE_STREAM)
+                          .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                          .setBufferSizeInBytes(maxOf(minOut, CHUNK * 2 * 4 * 2))
+                          .build()
+
+                      rec.startRecording()
+                      trk.play()
+
+                      val buf = FloatArray(CHUNK * 2)
+                      var silent = 0
+                      var state = -1
+                      var holdTick = 0
+
+                      // Muting the phone silences the doubled copy, but a few devices apply
+                      // that mute before the capture tap, which would leave us with nothing.
+                      // Watch the first seconds and back off if that is the case.
+                      var phase = 0
+                      var phaseBlocks = 0
+                      var peakMuted = 0f
+                      var peakOpen = 0f
+
+                      while (!quit) {
+                          val n = rec.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
+                          if (n < 0) throw IllegalStateException("capture error ($n)")
+                          if (n == 0) continue
+
+                          var pk = 0f
+                          for (k in 0 until n) {
+                              val a = abs(buf[k])
+                              if (a > pk) pk = a
+                          }
+                          val has = pk > 0.00001f
+                          if (has) {
+                              silent = 0
+                              dsp.process(buf, n)
+                          } else {
+                              silent++
+                          }
+
+                          val st = if (has) 1 else if (silent > 50) 0 else state
+                          if (st != state) {
+                              state = st
+                              Engine.status = if (st == 1) "Processing audio live"
+                              else "Running, but no audio yet. Start something playing."
+                          }
+
+                          if (has || silent <= 50) trk.write(buf, 0, n, AudioTrack.WRITE_BLOCKING)
+
+                          when (phase) {
+                              0 -> {
+                                  if (pk > peakMuted) peakMuted = pk
+                                  if (++phaseBlocks > 100) {      // ~2 s
+                                      phaseBlocks = 0
+                                      if (peakMuted > 0.0005f || !Engine.mutePhone) {
+                                          phase = 2              // mute is fine, carry on
+                                      } else {
+                                          Engine.testUnmute()    // listen for 1.5 s unmuted
+                                          phase = 1
+                                      }
+                                  }
+                              }
+                              1 -> {
+                                  if (pk > peakOpen) peakOpen = pk
+                                  if (++phaseBlocks > 75) {       // ~1.5 s
+                                      phaseBlocks = 0
+                                      phase = 2
+                                      if (peakOpen > 0.0005f) Engine.muteBlockedCapture()
+                                      else Engine.testRemute()
+                                  }
+                              }
+                              else -> {}
+                          }
+
+                          // every ~5 s, make sure the original is still silenced
+                          if (++holdTick > 250) {
+                              holdTick = 0
+                              Engine.holdMute()
+                          }
+                      }
+                  } catch (t: Throwable) {
+                      error = t.message ?: t.javaClass.simpleName
+                  } finally {
+                      try { rec?.stop() } catch (_: Throwable) {}
+                      try { rec?.release() } catch (_: Throwable) {}
+                      try { trk?.stop() } catch (_: Throwable) {}
+                      try { trk?.release() } catch (_: Throwable) {}
+                  }
+
+                  if (!quit && error != null) Engine.died(error)
+              }
+          }
+
           object Engine {
+              const val MODE_SUBMIX = 0
+              const val MODE_PROJECTION = 1
 
               @Volatile var running = false
               @Volatile var volume = 100
@@ -369,8 +624,18 @@ jobs:
               @Volatile var active: Set<String> = emptySet()
               @Volatile var status = "Engine is off."
               @Volatile var onDead: Runnable? = null
+              @Volatile var mode = MODE_SUBMIX
 
+              @Volatile var mutePhone = true
+              @Volatile var savedVol = -1
+              @Volatile var muteSuspended = false
+              private var savedAccVol = -1
+
+              private var appCtx: Context? = null
               private val main = Handler(Looper.getMainLooper())
+              private val dsp = Dsp(RATE.toDouble())
+              private var runner: Runner? = null
+              private var proj: MediaProjection? = null
               private var prefs: SharedPreferences? = null
 
               private val saveTask = Runnable {
@@ -386,13 +651,25 @@ jobs:
                   if (prefs != null) return
                   val p = ctx.applicationContext.getSharedPreferences("bass", Context.MODE_PRIVATE)
                   prefs = p
+                  appCtx = ctx.applicationContext
+                  mutePhone = p.getBoolean("mute", true)
+                  val stale = p.getInt("savedVol", -1)
+                  if (stale >= 0) {
+                      // the app was killed while muted; put the phone volume back
+                      val a = appCtx?.getSystemService(AudioManager::class.java)
+                      if (a != null && a.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+                          runCatching { a.setStreamVolume(AudioManager.STREAM_MUSIC, stale, 0) }
+                      }
+                      p.edit().remove("savedVol").apply()
+                  }
                   volume = p.getInt("vol", 100)
                   drive = p.getInt("drive", 70)
                   active = p.getStringSet("fx", emptySet())?.toSet() ?: emptySet()
+                  dsp.pending = Cfg(volume, drive, active)
               }
 
               fun applyAll() {
-                  if (running) SysFx.apply(volume, drive, active)
+                  dsp.pending = Cfg(volume, drive, active)
                   main.removeCallbacks(saveTask)
                   main.postDelayed(saveTask, 600)
               }
@@ -415,26 +692,125 @@ jobs:
                   applyAll()
               }
 
-              fun start(): Boolean {
-                  running = SysFx.start()
-                  if (running) {
-                      SysFx.apply(volume, drive, active)
-                      status = SysFx.status
-                  } else {
-                      status = SysFx.status
+              /**
+               * Can this phone hand us the output mix with no consent screen? Most retail
+               * phones say no (the permission behind it is signature-only); if it says yes
+               * the engine starts with no prompt at all.
+               */
+              fun canSubmix(): Boolean {
+                  var r: AudioRecord? = null
+                  return try {
+                      val fmt = AudioFormat.Builder()
+                          .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                          .setSampleRate(RATE)
+                          .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                          .build()
+                      r = AudioRecord.Builder()
+                          .setAudioSource(MediaRecorder.AudioSource.REMOTE_SUBMIX)
+                          .setAudioFormat(fmt)
+                          .setBufferSizeInBytes(CHUNK * 2 * 4 * 2)
+                          .build()
+                      r.state == AudioRecord.STATE_INITIALIZED
+                  } catch (t: Throwable) {
+                      false
+                  } finally {
+                      try { r?.release() } catch (_: Throwable) {}
                   }
-                  return running
+              }
+
+              fun setMute(on: Boolean) {
+                  mutePhone = on
+                  prefs?.edit()?.putBoolean("mute", on)?.apply()
+                  if (running) {
+                      if (on) muteVol() else unmuteVol()
+                  }
+              }
+
+              private fun muteVol() {
+                  val a = appCtx?.getSystemService(AudioManager::class.java) ?: return
+                  if (savedVol < 0) {
+                      savedVol = runCatching { a.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(-1)
+                      if (savedVol > 0) prefs?.edit()?.putInt("savedVol", savedVol)?.apply()
+                  }
+                  runCatching { a.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0) }
+
+                  // Our own playback rides the accessibility stream, which the music mute
+                  // does not touch. Make sure that stream is actually audible.
+                  runCatching {
+                      if (savedAccVol < 0) savedAccVol = a.getStreamVolume(AudioManager.STREAM_ACCESSIBILITY)
+                      val max = a.getStreamMaxVolume(AudioManager.STREAM_ACCESSIBILITY)
+                      if (a.getStreamVolume(AudioManager.STREAM_ACCESSIBILITY) < max * 7 / 10) {
+                          a.setStreamVolume(AudioManager.STREAM_ACCESSIBILITY, max, 0)
+                      }
+                  }
+              }
+
+              private fun unmuteVol() {
+                  val a = appCtx?.getSystemService(AudioManager::class.java) ?: return
+                  val v = savedVol
+                  if (v > 0) runCatching { a.setStreamVolume(AudioManager.STREAM_MUSIC, v, 0) }
+                  savedVol = -1
+                  runCatching {
+                      if (savedAccVol >= 0) a.setStreamVolume(AudioManager.STREAM_ACCESSIBILITY, savedAccVol, 0)
+                  }
+                  savedAccVol = -1
+                  prefs?.edit()?.remove("savedVol")?.apply()
+              }
+
+              /** Keep the original quiet even if something raises the volume mid-run. */
+              fun holdMute() {
+                  if (!running || !mutePhone || muteSuspended) return
+                  val a = appCtx?.getSystemService(AudioManager::class.java) ?: return
+                  if (runCatching { a.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0) != 0) muteVol()
+              }
+
+              /** Probe helpers used by the capture thread. */
+              fun testUnmute() = unmuteVol()
+
+              fun testRemute() {
+                  if (mutePhone) muteVol()
+              }
+
+              fun muteBlockedCapture() {
+                  muteSuspended = true
+                  status = "This phone mutes the capture too - keeping your volume up."
+              }
+
+              fun start(m: Int, p: MediaProjection? = null) {
+                  halt()
+                  muteSuspended = false
+                  mode = m
+                  proj = p
+                  dsp.pending = Cfg(volume, drive, active)
+                  running = true
+                  status = "Starting..."
+                  if (mutePhone) muteVol()
+                  val r = Runner(m, p, dsp)
+                  runner = r
+                  r.start()
+              }
+
+              private fun halt() {
+                  running = false
+                  unmuteVol()
+                  val r = runner
+                  runner = null
+                  if (r != null) r.quit = true
+                  if (mode == MODE_PROJECTION) {
+                      // a MediaProjection must be released when capture stops
+                      try { proj?.stop() } catch (_: Throwable) {}
+                  }
+                  proj = null
               }
 
               fun stop() {
-                  SysFx.stop()
-                  running = false
+                  halt()
                   status = "Engine is off."
               }
 
               fun died(msg: String) {
                   main.post {
-                      stop()
+                      halt()
                       status = msg
                       onDead?.run()
                   }
@@ -452,7 +828,12 @@ jobs:
           import android.app.Service
           import android.content.Intent
           import android.content.pm.ServiceInfo
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
           import android.os.IBinder
+          import android.os.Looper
           import androidx.core.app.NotificationCompat
           import androidx.core.app.ServiceCompat
 
@@ -480,12 +861,55 @@ jobs:
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  ServiceCompat.startForeground(
-                      this, 1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                  )
+                  val mode = intent?.getIntExtra("mode", Engine.MODE_SUBMIX) ?: Engine.MODE_SUBMIX
+
+                  if (mode == Engine.MODE_PROJECTION) {
+                      ServiceCompat.startForeground(
+                          this, 1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                      )
+                  } else {
+                      ServiceCompat.startForeground(
+                          this, 1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                      )
+                  }
+
+                  val p: MediaProjection? = if (mode == Engine.MODE_PROJECTION) {
+                      val code = intent?.getIntExtra("code", 0) ?: 0
+                      @Suppress("DEPRECATION")
+                      val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                          intent?.getParcelableExtra("data", Intent::class.java)
+                      } else {
+                          intent?.getParcelableExtra("data")
+                      }
+                      if (data == null) {
+                          Engine.stop()
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                      val mpm = getSystemService(MediaProjectionManager::class.java)
+                      val proj: MediaProjection? = try {
+                          mpm.getMediaProjection(code, data)
+                      } catch (_: Throwable) {
+                          null
+                      }
+                      if (proj == null) {
+                          Engine.status = "The screen-capture permission expired. Tap Start again."
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                      proj.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              Engine.stop()
+                              stopSelf()
+                          }
+                      }, Handler(Looper.getMainLooper()))
+                      proj
+                  } else {
+                      null
+                  }
 
                   Engine.onDead = Runnable { stopSelf() }
-                  if (!Engine.start()) stopSelf()
+                  Engine.start(mode, p)
                   return START_NOT_STICKY
               }
 
@@ -509,6 +933,8 @@ jobs:
           import android.graphics.Color
           import android.graphics.Typeface
           import android.graphics.drawable.GradientDrawable
+          import android.media.projection.MediaProjectionConfig
+          import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
@@ -576,6 +1002,33 @@ jobs:
 
               private val notifPerm =
                   registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+              private val micPerm =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                      if (ok) beginStart()
+                      else {
+                          Engine.status = "Microphone access is what lets the app read audio."
+                          refresh()
+                      }
+                  }
+
+              private val projLauncher =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                      val data = r.data
+                      if (r.resultCode == RESULT_OK && data != null) {
+                          val i = Intent(this, FxService::class.java)
+                              .putExtra("mode", Engine.MODE_PROJECTION)
+                              .putExtra("code", r.resultCode)
+                              .putExtra("data", data)
+                          ContextCompat.startForegroundService(this, i)
+                          Engine.status = "Starting..."
+                      } else {
+                          Engine.status = "Capture permission was denied."
+                      }
+                      refresh()
+                      handler.postDelayed({ refresh() }, 500)
+                      handler.postDelayed({ refresh() }, 1500)
+                  }
 
               private val ticker = object : Runnable {
                   override fun run() {
@@ -651,10 +1104,43 @@ jobs:
 
               // ---- starting ---------------------------------------------------------
 
-              private fun startSystemEngine() {
-                  ContextCompat.startForegroundService(this, Intent(this, FxService::class.java))
+              private fun beginStart() {
+                  if (busy) return
+                  busy = true
+                  Engine.status = "Checking capture..."
                   refresh()
-                  handler.postDelayed({ refresh() }, 400)
+                  Thread {
+                      val direct = Engine.canSubmix()
+                      handler.post {
+                          busy = false
+                          if (direct) startWithMode(Engine.MODE_SUBMIX) else askForCapture()
+                      }
+                  }.start()
+              }
+
+              private fun startWithMode(mode: Int) {
+                  val i = Intent(this, FxService::class.java).putExtra("mode", mode)
+                  ContextCompat.startForegroundService(this, i)
+                  Engine.status = "Starting..."
+                  refresh()
+              }
+
+              /** No prompt-free route on this phone, so ask the system for the capture token. */
+              private fun askForCapture() {
+                  Engine.status = "Confirm the capture prompt to start."
+                  refresh()
+                  val mpm = getSystemService(MediaProjectionManager::class.java)
+                  val intent = if (Build.VERSION.SDK_INT >= 34) {
+                      mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                  } else {
+                      mpm.createScreenCaptureIntent()
+                  }
+                  try {
+                      projLauncher.launch(intent)
+                  } catch (t: Throwable) {
+                      Engine.status = "This phone would not open the capture prompt."
+                      refresh()
+                  }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
@@ -709,7 +1195,7 @@ jobs:
                   info.setPadding(0, dp(10), 0, 0)
                   hero.addView(info)
                   val how = tv(
-                      "Runs on the phone's own audio mix: no permission, no screen sharing, no double sound.",
+                      "Android asks once to confirm audio capture. Nothing on your screen is recorded or stored.",
                       11f, DIM
                   )
                   how.gravity = Gravity.CENTER
@@ -717,13 +1203,43 @@ jobs:
                   hero.addView(how)
                   root.addView(hero)
 
+                  // Double-sound guard
+                  val muteCard = card()
+                  muteCard.addView(label("DOUBLE SOUND"))
+                  val muteNote = tv(
+                      "The phone keeps playing the original under the processed copy. With this on, the phone's own output is muted while the engine runs and your volume is put back when you stop.",
+                      11f, MUTED
+                  )
+                  muteNote.setPadding(0, dp(6), 0, 0)
+                  muteCard.addView(muteNote)
+                  val muteBtn = plainButton("")
+                  muteBtn.background = box(BG, 16, Color.parseColor("#44444A"))
+                  val mlp = LinearLayout.LayoutParams(-1, dp(48))
+                  mlp.topMargin = dp(12)
+                  muteBtn.layoutParams = mlp
+                  fun paintMute() {
+                      muteBtn.text = if (Engine.mutePhone) "Phone output muted while running: ON"
+                      else "Phone output muted while running: OFF"
+                  }
+                  paintMute()
+                  muteBtn.setOnClickListener {
+                      Engine.setMute(!Engine.mutePhone)
+                      paintMute()
+                  }
+                  muteCard.addView(muteBtn)
+                  root.addView(muteCard)
+
                   btnPower.setOnClickListener {
                       if (Engine.running) {
                           stopService(Intent(this, FxService::class.java))
                           Engine.stop()
                           refresh()
+                      } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED
+                      ) {
+                          micPerm.launch(Manifest.permission.RECORD_AUDIO)
                       } else {
-                          startSystemEngine()
+                          beginStart()
                       }
                   }
 
@@ -804,10 +1320,6 @@ jobs:
                       tile.setOnClickListener {
                           Engine.toggle(name)
                           refreshTiles()
-                          if ((name == "Full Distort" || name == "Sonic Destructor") && name in Engine.active) {
-                              Engine.status = "Full Distort is live - it cracks the mix on the way out."
-                              refresh()
-                          }
                       }
                       grid.addView(tile)
                   }
