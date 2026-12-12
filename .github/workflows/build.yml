@@ -70,8 +70,8 @@ jobs:
                   applicationId = "com.example.bassapp"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 13
-                  versionName = "13.0"
+                  versionCode = 14
+                  versionName = "14.0"
               }
 
               buildTypes {
@@ -174,6 +174,7 @@ jobs:
 
               private var preEqBands = 0
               private var mbcBands = 0
+              private var saturator = false
               private var eqLo = -1500
               private var eqHi = 1500
 
@@ -217,10 +218,28 @@ jobs:
                       }
                   }
 
+                  // A limiter that actually took the parameters is the only saturator the
+                  // platform offers outside capture.
+                  saturator = false
+                  dyn?.let { d ->
+                      saturator = runCatching {
+                          d.setInputGainAllChannelsTo(0f)
+                          d.setLimiterAllChannelsTo(
+                              DynamicsProcessing.Limiter(true, true, 0, 0.2f, 40f, 20f, -6f, 0f)
+                          )
+                          d.enabled = true
+                          d.hasControl()
+                      }.getOrDefault(false)
+                      if (!saturator) runCatching { d.enabled = false }
+                  }
+
                   val any = bass != null || eq != null || loud != null || virt != null || dyn != null
                   open = any
-                  status = if (any) "Live on the phone's mix. No prompt, no capture."
-                  else "This phone refused every system effect."
+                  status = when {
+                      !any -> "This phone refused every system effect."
+                      saturator -> "Live: bass, EQ, loudness and the mixer's limiter."
+                      else -> "Live: bass, EQ, loudness. This phone has no mixer saturator."
+                  }
                   return any
               }
 
@@ -290,23 +309,23 @@ jobs:
                           p.setLimiterAllChannelsTo(DynamicsProcessing.Limiter(true, false, 0, 1f, 60f, 1f, 0f, 0f))
                       } else {
                           // more drive = more push into the wall
-                          val gain = if (crunch) 20f + d * 10f else 13f + d * 8f
-                          val threshold = if (crunch) -3f else -6f
-                          val ratio = if (crunch) 40f else 20f
-                          val post = if (crunch) 8f else 5f
+                          val gain = if (crunch) 26f + d * 8f else 18f + d * 8f
+                          val threshold = if (crunch) -2f else -4f
+                          val ratio = if (crunch) 60f else 30f
+                          val post = if (crunch) 10f else 6f
 
                           p.setInputGainAllChannelsTo(gain.coerceIn(0f, 30f))
                           p.setLimiterAllChannelsTo(
-                              DynamicsProcessing.Limiter(true, true, 0, 0.2f, 40f, ratio, threshold, post)
+                              DynamicsProcessing.Limiter(true, true, 0, 0.05f, 30f, ratio, threshold, post)
                           )
 
                           // keep the bottom fat while everything above is being crushed
                           for (b in 0 until preEqBands) {
                               val g = when (b) {
-                                  0 -> if (crunch) 12f else 10f
-                                  1 -> 7f
-                                  2 -> 4f
-                                  else -> 2f
+                                  0 -> if (crunch) 12f else 12f
+                                  1 -> if (crunch) 10f else 9f
+                                  2 -> if (crunch) 6f else 4f
+                                  else -> if (crunch) 5f else 3f
                               }
                               val band = runCatching { p.getPreEqBandByChannelIndex(0, b) }.getOrNull() ?: continue
                               band.gain = g
@@ -321,8 +340,8 @@ jobs:
                       var target = 0
                       if (volume > 100) target += (volume - 100) * 8
                       if ("Loud Mode" in fx) target += 500
-                      if (dist) target += 250
-                      if (crunch) target += 400
+                      if (dist) target += if (saturator) 250 else 900
+                      if (crunch) target += if (saturator) 400 else 1200
                       le.setTargetGain(target.coerceIn(0, 2000))
                       le.enabled = target > 0
                   }
