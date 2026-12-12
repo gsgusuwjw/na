@@ -57,6 +57,7 @@ jobs:
           android.nonTransitiveRClass=true
           EOF
 
+          # --- APP BUILD GRADLE (UPDATED SHIZUKU & PROGUARD) ---
           cat << 'EOF' > app/build.gradle.kts
           plugins {
               id("com.android.application")
@@ -69,18 +70,17 @@ jobs:
                   applicationId = "com.example.bassapp"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 11
-                  versionName = "11.0"
+                  versionCode = 12
+                  versionName = "12.0"
               }
               buildTypes {
                   release {
                       isMinifyEnabled = true
                       isShrinkResources = true
-                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
                       signingConfig = signingConfigs.getByName("debug")
                   }
               }
-              // Required for AIDL UserService
               buildFeatures {
                   aidl = true
               }
@@ -100,8 +100,28 @@ jobs:
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("androidx.activity:activity-ktx:1.9.1")
-              implementation("dev.rikka.shizuku:api:13.1.5")
-              implementation("dev.rikka.shizuku:provider:13.1.5")
+              // Updated to Shizuku 13.6.0 for Android 16 support
+              implementation("dev.rikka.shizuku:api:13.6.0")
+              implementation("dev.rikka.shizuku:provider:13.6.0")
+          }
+          EOF
+
+          # --- PROGUARD RULES (CRITICAL FIX) ---
+          cat << 'EOF' > app/proguard-rules.pro
+          # Keep Shizuku API classes
+          -keep class rikka.shizuku.** { *; }
+          -keep class moe.shizuku.** { *; }
+          
+          # Keep your custom AIDL interface
+          -keep class com.example.bassapp.IShizukuAudioService { *; }
+          -keep class com.example.bassapp.IShizukuAudioService$Stub { *; }
+          
+          # Keep the UserService that Shizuku instantiates reflectively
+          -keep class com.example.bassapp.ShizukuAudioService { *; }
+          
+          # Keep AIDL Parcelable classes if you add them later
+          -keep class * implements android.os.Parcelable {
+              public static final android.os.Parcelable$Creator *;
           }
           EOF
 
