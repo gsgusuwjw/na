@@ -70,8 +70,8 @@ jobs:
                   applicationId = "com.example.bassapp"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 11
-                  versionName = "11.0"
+                  versionCode = 12
+                  versionName = "12.0"
               }
 
               buildTypes {
@@ -117,6 +117,7 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
@@ -145,6 +146,128 @@ jobs:
 
               </application>
           </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/example/bassapp/SysFx.kt
+          package com.example.bassapp
+
+          import android.media.audiofx.BassBoost
+          import android.media.audiofx.Equalizer
+          import android.media.audiofx.LoudnessEnhancer
+          import android.media.audiofx.Virtualizer
+
+          /**
+           * Effects on the device's global output mix (audio session 0). Android gates that
+           * on MODIFY_AUDIO_SETTINGS, a normal permission, so this needs no capture consent,
+           * no screen sharing and no root. Works for whatever plays through the main mix.
+           */
+          object SysFx {
+
+              private var bass: BassBoost? = null
+              private var eq: Equalizer? = null
+              private var loud: LoudnessEnhancer? = null
+              private var virt: Virtualizer? = null
+
+              @Volatile var open = false
+              @Volatile var status = "System effects are off."
+
+              private fun drop() {
+                  runCatching { bass?.enabled = false; bass?.release() }
+                  runCatching { eq?.enabled = false; eq?.release() }
+                  runCatching { loud?.enabled = false; loud?.release() }
+                  runCatching { virt?.enabled = false; virt?.release() }
+                  bass = null
+                  eq = null
+                  loud = null
+                  virt = null
+                  open = false
+              }
+
+              fun start(): Boolean {
+                  drop()
+                  var made = 0
+                  bass = runCatching { BassBoost(0, 0) }.getOrNull()?.also { made++ }
+                  eq = runCatching { Equalizer(0, 0) }.getOrNull()?.also { made++ }
+                  loud = runCatching { LoudnessEnhancer(0) }.getOrNull()?.also { made++ }
+                  virt = runCatching { Virtualizer(0, 0) }.getOrNull()?.also { made++ }
+
+                  if (made == 0) {
+                      drop()
+                      status = "This phone blocks system effects. Use the distortion engine."
+                      return false
+                  }
+                  open = true
+                  status = "System effects on. No prompt, no screen capture."
+                  return true
+              }
+
+              fun stop() {
+                  drop()
+                  status = "System effects are off."
+              }
+
+              /** Map the app's switches onto the platform effects. */
+              fun apply(volume: Int, drive: Int, fx: Set<String>) {
+                  if (!open) return
+
+                  val bassOn = "Bass Boost" in fx
+                  val beta = bass
+                  if (beta != null) {
+                      val strength = if (bassOn) (400 + drive * 6).coerceIn(400, 1000).toShort() else 0.toShort()
+                      runCatching {
+                          beta.setStrength(strength)
+                          beta.enabled = bassOn
+                      }
+                  }
+
+                  val e = eq
+                  if (e != null) {
+                      val range = runCatching { e.bandLevelRange }.getOrNull()
+                      val hi = (range?.getOrNull(1) ?: 1500).toInt()
+                      val lo = (range?.getOrNull(0) ?: -1500).toInt()
+                      fun lvl(mb: Int) = mb.coerceIn(lo, hi).toShort()
+                      val bands = runCatching { e.numberOfBands.toInt() }.getOrDefault(0)
+                      val treb = "Treble Boost" in fx
+                      val voc = "Vocal Boost" in fx
+                      val crush = "Full Distort" in fx || "Sonic Destructor" in fx
+
+                      runCatching {
+                          for (b in 0 until bands) {
+                              val level = when {
+                                  // lowest third is the bass shelf
+                                  b < 2 -> if (bassOn) lvl(700 + drive * 4) else lvl(0)
+                                  b == 2 -> if (voc) lvl(500) else lvl(0)
+                                  else -> if (treb || crush) lvl(600) else lvl(0)
+                              }
+                              e.setBandLevel(b.toShort(), level)
+                          }
+                          e.enabled = bands > 0
+                      }
+                  }
+
+                  val v = virt
+                  if (v != null) {
+                      val on = "3D Surround" in fx
+                      runCatching {
+                          v.setStrength(if (on) 900.toShort() else 0.toShort())
+                          v.enabled = on
+                      }
+                  }
+
+                  val le = loud
+                  if (le != null) {
+                      var gain = 0
+                      if (volume > 100) gain += (volume - 100) * 8
+                      if ("Loud Mode" in fx) gain += 500
+                      if ("Full Distort" in fx || "Sonic Destructor" in fx) gain += 150
+                      gain = gain.coerceIn(0, 1600)
+                      runCatching {
+                          le.setTargetGain(gain)
+                          le.enabled = gain > 0
+                      }
+                  }
+              }
+          }
           EOF
 
           cat << 'EOF' > app/src/main/java/com/example/bassapp/Engine.kt
@@ -572,6 +695,7 @@ jobs:
           object Engine {
               const val MODE_SUBMIX = 0
               const val MODE_PROJECTION = 1
+              const val MODE_SYSTEM = 2
 
               @Volatile var running = false
               @Volatile var volume = 100
@@ -607,7 +731,8 @@ jobs:
               }
 
               fun applyAll() {
-                  dsp.pending = Cfg(volume, drive, active)
+                  if (mode == MODE_SYSTEM && running) SysFx.apply(volume, drive, active)
+                  else dsp.pending = Cfg(volume, drive, active)
                   main.removeCallbacks(saveTask)
                   main.postDelayed(saveTask, 600)
               }
@@ -656,6 +781,22 @@ jobs:
                   }
               }
 
+              /** No capture, no prompt: platform effects on the global output mix. */
+              fun startSystem(): Boolean {
+                  halt()
+                  if (!SysFx.start()) {
+                      mode = MODE_SYSTEM
+                      running = false
+                      status = SysFx.status
+                      return false
+                  }
+                  mode = MODE_SYSTEM
+                  running = true
+                  status = SysFx.status
+                  SysFx.apply(volume, drive, active)
+                  return true
+              }
+
               fun start(m: Int, p: MediaProjection? = null) {
                   halt()
                   mode = m
@@ -669,6 +810,7 @@ jobs:
               }
 
               private fun halt() {
+                  if (mode == MODE_SYSTEM) SysFx.stop()
                   running = false
                   val r = runner
                   runner = null
@@ -748,6 +890,12 @@ jobs:
                       ServiceCompat.startForeground(
                           this, 1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
                       )
+                  }
+
+                  if (mode == Engine.MODE_SYSTEM) {
+                      Engine.onDead = Runnable { stopSelf() }
+                      if (!Engine.startSystem()) stopSelf()
+                      return START_NOT_STICKY
                   }
 
                   val p: MediaProjection? = if (mode == Engine.MODE_PROJECTION) {
@@ -854,6 +1002,7 @@ jobs:
               private lateinit var pill: TextView
               private lateinit var info: TextView
               private lateinit var btnPower: Button
+              private lateinit var btnDistort: Button
               private lateinit var keepCard: LinearLayout
               private lateinit var pillOnBg: GradientDrawable
               private lateinit var pillOffBg: GradientDrawable
@@ -995,6 +1144,13 @@ jobs:
                   }.start()
               }
 
+              private fun startSystemEngine() {
+                  val i = Intent(this, FxService::class.java).putExtra("mode", Engine.MODE_SYSTEM)
+                  ContextCompat.startForegroundService(this, i)
+                  refresh()
+                  handler.postDelayed({ refresh() }, 400)
+              }
+
               private fun startWithMode(mode: Int) {
                   val i = Intent(this, FxService::class.java).putExtra("mode", mode)
                   ContextCompat.startForegroundService(this, i)
@@ -1067,12 +1223,33 @@ jobs:
                   plp.topMargin = dp(12)
                   btnPower.layoutParams = plp
                   hero.addView(btnPower)
+                  btnDistort = plainButton("DISTORTION ENGINE  (ASKS ONCE)")
+                  btnDistort.textSize = 12f
+                  btnDistort.setTextColor(MUTED)
+                  btnDistort.background = box(BG, 16, Color.parseColor("#3A3A3A"))
+                  val dlp = LinearLayout.LayoutParams(-1, dp(44))
+                  dlp.topMargin = dp(8)
+                  btnDistort.layoutParams = dlp
+                  btnDistort.setOnClickListener {
+                      if (Engine.running) {
+                          stopService(Intent(this, FxService::class.java))
+                          Engine.stop()
+                          refresh()
+                      } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED
+                      ) {
+                          micPerm.launch(Manifest.permission.RECORD_AUDIO)
+                      } else {
+                          beginStart()
+                      }
+                  }
+                  hero.addView(btnDistort)
                   info = tv("", 12f, MUTED)
                   info.gravity = Gravity.CENTER
                   info.setPadding(0, dp(10), 0, 0)
                   hero.addView(info)
                   val how = tv(
-                      "Android asks once to confirm audio capture. Nothing on your screen is recorded or stored.",
+                      "Starts instantly with no permission and no screen sharing. Distortion needs Android's one-time capture confirm.",
                       11f, DIM
                   )
                   how.gravity = Gravity.CENTER
@@ -1085,12 +1262,8 @@ jobs:
                           stopService(Intent(this, FxService::class.java))
                           Engine.stop()
                           refresh()
-                      } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-                          != PackageManager.PERMISSION_GRANTED
-                      ) {
-                          micPerm.launch(Manifest.permission.RECORD_AUDIO)
                       } else {
-                          beginStart()
+                          startSystemEngine()
                       }
                   }
 
@@ -1171,6 +1344,13 @@ jobs:
                       tile.setOnClickListener {
                           Engine.toggle(name)
                           refreshTiles()
+                          val crunchy = name == "Full Distort" || name == "Sonic Destructor"
+                          if (crunchy && name in Engine.active) {
+                              Engine.status = if (Engine.running && Engine.mode != Engine.MODE_SYSTEM)
+                                  "Crunch is live."
+                              else "That one is distortion - tap DISTORTION ENGINE to hear it."
+                              refresh()
+                          }
                       }
                       grid.addView(tile)
                   }
